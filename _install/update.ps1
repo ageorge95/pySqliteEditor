@@ -57,7 +57,7 @@ $VENV_DIR = 'venv'
 # the existing virtual environment's Python is outside the range.
 #   '>=3.10,<3.14'   any 3.10.x - 3.13.x
 #   '3.12'           only 3.12.x
-$PYTHON_VERSION = '>=3.10,<3.14'
+$PYTHON_VERSION = '>=3.15.3'
 
 # Set to $true to install uv automatically when it's not found.
 $AUTO_INSTALL_UV = $true
