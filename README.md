@@ -82,15 +82,13 @@ Update the environment later with `_install_templates\update.ps1` or
 
 - Windows: `START.bat` (optionally followed by a database path)
 - Any platform, inside the virtual environment: `python -m py_sqlite_editor.main [database]`
-- After installing the wheel: `py-sqlite-editor [database]`
 
 ## Building
 
+This project is distributed as an executable only; no Python package or wheel is built.
+
 - Executable (PyInstaller, one folder): `BUILD_release.bat` (Windows) or
   `./BUILD_release.sh` (Linux); the output goes to `dist\main\`.
-- Wheel: `BUILD_wheels.bat` (Windows) or `./BUILD_wheels.sh` (Linux); the output
-  goes to `dist\wheels\`. Settings (Python versions, upload server) are at the top
-  of `build_wheels.py`. Pass `--no-pause` to skip the final pause (CI).
 
 The version is read from `py_sqlite_editor/version.txt` and the dependencies
 from `requirements.txt`.
