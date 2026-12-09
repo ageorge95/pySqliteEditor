@@ -1,0 +1,11 @@
+/.idea
+*.pyc
+/__pycache__
+/venv
+/activate.bat
+/activate.ps1
+/activate.sh
+/build
+/dist
+/*.egg-info
+.pytest_cache/
