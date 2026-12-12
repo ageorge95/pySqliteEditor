@@ -20,11 +20,10 @@ A simple, modern SQLite editor written in Python with PySide6.
   - `NULL` and BLOB values are shown in grey; views are read-only
   - Ctrl+C copies the selected cells (pastes into spreadsheets)
   - export the rows matching the filter, in the shown order, to CSV
-- **SQL tabs** (as many as you like): syntax highlighting; Ctrl+Enter or F5
-  runs all statements or only the selected text; the result of the last query is
-  shown in a sortable grid (first 100,000 rows) and a log lists the affected rows,
-  timing and errors. Tabs can be loaded from / saved to `.sql` files and the result
-  exported to CSV.
+- **Execute SQL** tab: syntax highlighting; Ctrl+Enter or F5 runs all
+  statements or only the selected text; the result of the last query is shown in
+  a sortable grid (first 100,000 rows) and a log lists the affected rows, timing
+  and errors. The result can be exported to CSV.
 - **Create Table** dialog with a live preview of the `CREATE TABLE` statement.
 - **Import CSV** into a new table (column types are guessed: INTEGER, REAL or
   TEXT; values with leading zeros stay text) or into an existing one (columns
@@ -57,8 +56,7 @@ first). Foreign key constraints are enforced (`PRAGMA foreign_keys = ON`).
 | Ctrl+N / Ctrl+O | New / open database |
 | Ctrl+S | Write changes |
 | Ctrl+R | Refresh the schema and the shown table |
-| Ctrl+T / Ctrl+W | New / close SQL tab |
-| Ctrl+Enter, F5 | Execute the SQL (or the selected part) of the current tab |
+| Ctrl+Enter, F5 | Execute the SQL (or the selected part) in the *Execute SQL* tab |
 | F2, double-click | Edit the current cell |
 | Ctrl+C | Copy the selected cells |
 | Ctrl+Q | Exit |
@@ -110,7 +108,7 @@ python -m pytest
 | `py_sqlite_editor/main.py` | Entry point; also makes sure the Windows taskbar icon shows up |
 | `py_sqlite_editor/main_window.py` | Main window: menus, schema tree, tabs, settings |
 | `py_sqlite_editor/browse_tab.py` | *Browse Data* tab |
-| `py_sqlite_editor/sql_tab.py` | SQL editor tab |
+| `py_sqlite_editor/sql_tab.py` | *Execute SQL* tab |
 | `py_sqlite_editor/dialogs.py` | *Create Table* and *Import CSV* dialogs |
 | `py_sqlite_editor/models.py` | Qt table models (lazy loaded table data, query results) |
 | `py_sqlite_editor/widgets.py` | Shared widgets: data grid, SQL editor, helpers |

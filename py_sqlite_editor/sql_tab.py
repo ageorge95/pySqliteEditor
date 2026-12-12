@@ -1,6 +1,5 @@
-"""SQL tab: an SQL editor, the result grid of the last query and a message log."""
+"""'Execute SQL' tab: an SQL editor, the result grid of the last query and a message log."""
 
-import os
 import sqlite3
 import time
 
@@ -19,13 +18,10 @@ from py_sqlite_editor.database import MAX_RESULT_ROWS, is_read_only, split_state
 from py_sqlite_editor.models import ResultModel
 from py_sqlite_editor.widgets import (DataView,
                                       SqlEditor,
-                                      ask_open_path,
                                       ask_save_path,
                                       make_action,
                                       monospace_font,
                                       theme_icon)
-
-SQL_FILTER = 'SQL files (*.sql);;All files (*)'
 
 
 def _short(statement, length=80):
@@ -35,18 +31,14 @@ def _short(statement, length=80):
 
 class SqlTab(QWidget):
     executed = Signal(bool)  # True when the statements may have changed the database
-    title_changed = Signal()
 
-    def __init__(self, get_db, title, parent=None):
+    def __init__(self, get_db, parent=None):
         super().__init__(parent)
         self.get_db = get_db
-        self.default_title = title
-        self.file_path = None
 
         self.editor = SqlEditor()
         self.editor.setPlaceholderText('Write SQL here. Ctrl+Enter or F5 executes all statements, '
                                        'or only the selected text.')
-        self.editor.document().modificationChanged.connect(lambda _: self.title_changed.emit())
 
         self.results = DataView()
         self.results.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -67,13 +59,6 @@ class SqlTab(QWidget):
                                       theme_icon('MediaPlaybackStart', QStyle.SP_MediaPlay),
                                       tip='Execute all statements, or only the selected text (Ctrl+Enter, F5)'))
         toolbar.addSeparator()
-        toolbar.addAction(make_action(self, 'Open…', self.open_file,
-                                      theme_icon('DocumentOpen', QStyle.SP_DialogOpenButton),
-                                      tip='Load an SQL file into this tab'))
-        toolbar.addAction(make_action(self, 'Save', self.save_file,
-                                      theme_icon('DocumentSave', QStyle.SP_DialogSaveButton),
-                                      tip='Save this tab to an SQL file'))
-        toolbar.addSeparator()
         toolbar.addAction(self.export_action)
 
         splitter = QSplitter(Qt.Vertical)
@@ -86,52 +71,6 @@ class SqlTab(QWidget):
         layout.setContentsMargins(6, 2, 6, 4)
         layout.addWidget(toolbar)
         layout.addWidget(splitter, 1)
-
-    # ------------------------------------------------------------ title / file
-
-    def title(self):
-        name = os.path.basename(self.file_path) if self.file_path else self.default_title
-        return name + ('*' if self.editor.document().isModified() else '')
-
-    def needs_saving(self):
-        return self.editor.document().isModified() and bool(self.editor.toPlainText().strip())
-
-    def load_file(self, path):
-        try:
-            with open(path, encoding='utf-8', errors='replace') as file:
-                text = file.read()
-        except OSError as error:
-            QMessageBox.warning(self, 'Open SQL File', f'Cannot read the file:\n{error}')
-            return False
-        self.editor.setPlainText(text)
-        self.editor.document().setModified(False)
-        self.file_path = path
-        self.title_changed.emit()
-        return True
-
-    def open_file(self):
-        if self.needs_saving() and QMessageBox.question(
-                self, 'Open SQL File', 'Replace the unsaved text in this tab?') != QMessageBox.Yes:
-            return
-        path = ask_open_path(self, 'Open SQL File', SQL_FILTER)
-        if path:
-            self.load_file(path)
-
-    def save_file(self):
-        """Save to the tab's file (asking for one the first time); return False when not saved."""
-        path = self.file_path or ask_save_path(self, 'Save SQL File', f'{self.default_title}.sql', SQL_FILTER)
-        if not path:
-            return False
-        try:
-            with open(path, 'w', encoding='utf-8', newline='') as file:
-                file.write(self.editor.toPlainText())
-        except OSError as error:
-            QMessageBox.warning(self, 'Save SQL File', f'Cannot write the file:\n{error}')
-            return False
-        self.file_path = path
-        self.editor.document().setModified(False)
-        self.title_changed.emit()
-        return True
 
     # ------------------------------------------------------------ execution
 

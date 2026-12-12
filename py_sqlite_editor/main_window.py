@@ -1,4 +1,4 @@
-"""Main window: schema tree with the SQL of the selected object, 'Browse Data' tab and SQL tabs."""
+"""Main window: schema tree with the SQL of the selected object, 'Browse Data' and 'Execute SQL' tabs."""
 
 import os
 import platform
@@ -14,9 +14,7 @@ from PySide6.QtWidgets import (QApplication,
                                QMessageBox,
                                QSplitter,
                                QStyle,
-                               QTabBar,
                                QTabWidget,
-                               QToolButton,
                                QTreeWidget,
                                QTreeWidgetItem)
 
@@ -47,7 +45,6 @@ class MainWindow(QMainWindow):
         self.version = version
         self.db = None
         self.objects = {}  # (type, name) -> SchemaObject
-        self.sql_tab_count = 0
         self.theme = 'System'
         self._applying_theme = False
         self.settings = QSettings()
@@ -72,8 +69,6 @@ class MainWindow(QMainWindow):
             hints.colorSchemeChanged.connect(lambda *_: self._on_color_scheme_changed())
 
         self._restore_layout()
-        self.new_sql_tab()
-        self.tabs.setCurrentWidget(self.browse_tab)
         self.update_state()
         if path:
             QTimer.singleShot(0, lambda: self.open_database(path))
@@ -104,15 +99,10 @@ class MainWindow(QMainWindow):
         self.refresh_action = make_action(self, '&Refresh', self.refresh,
                                           theme_icon('ViewRefresh', QStyle.SP_BrowserReload), ['Ctrl+R'],
                                           'Read the schema and the shown table again')
-        self.new_tab_action = make_action(self, '&New SQL Tab', lambda: self.new_sql_tab(),
-                                          theme_icon('ListAdd', QStyle.SP_FileDialogNewFolder), ['Ctrl+T'],
-                                          'Open a new SQL editor tab')
         self.execute_action = make_action(self, '&Execute SQL', self.execute_sql,
                                           theme_icon('MediaPlaybackStart', QStyle.SP_MediaPlay),
                                           ['Ctrl+Return', 'Ctrl+Enter', 'F5'],
-                                          'Execute the SQL of the current tab (Ctrl+Enter, F5)')
-        self.close_tab_action = make_action(self, '&Close SQL Tab', lambda: self.close_tab(self.tabs.currentIndex()),
-                                            shortcuts=['Ctrl+W'])
+                                          "Execute the SQL of the 'Execute SQL' tab (Ctrl+Enter, F5)")
         self.about_action = make_action(self, '&About', self.about)
 
     def _create_widgets(self):
@@ -138,20 +128,14 @@ class MainWindow(QMainWindow):
         self.browse_tab.changed.connect(self.update_state)
         self.browse_tab.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
 
+        self.sql_tab = SqlTab(lambda: self.db)
+        self.sql_tab.executed.connect(self._after_sql)
+
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.setTabsClosable(True)
-        self.tabs.setMovable(True)
         self.tabs.addTab(self.browse_tab, 'Browse Data')
-        for side in (QTabBar.LeftSide, QTabBar.RightSide):
-            if self.tabs.tabBar().tabButton(0, side):
-                self.tabs.tabBar().setTabButton(0, side, None)
-        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.addTab(self.sql_tab, 'Execute SQL')
         self.tabs.currentChanged.connect(lambda _index: self.update_state())
-        new_tab_button = QToolButton()
-        new_tab_button.setDefaultAction(self.new_tab_action)
-        new_tab_button.setAutoRaise(True)
-        self.tabs.setCornerWidget(new_tab_button, Qt.TopRightCorner)
 
         self.main_splitter = QSplitter(Qt.Horizontal)
         self.main_splitter.addWidget(self.left_splitter)
@@ -176,8 +160,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.refresh_action)
 
-        menu = self.menuBar().addMenu('&SQL')
-        menu.addActions([self.new_tab_action, self.execute_action, self.close_tab_action])
+        # Not in a menu, but added to the window so that its shortcuts (Ctrl+Enter, F5) still work.
+        self.addAction(self.execute_action)
 
         menu = self.menuBar().addMenu('&View')
         theme_menu = menu.addMenu('&Theme')
@@ -203,8 +187,6 @@ class MainWindow(QMainWindow):
         toolbar.addActions([self.write_action, self.revert_action])
         toolbar.addSeparator()
         toolbar.addActions([self.create_table_action, self.import_action, self.refresh_action])
-        toolbar.addSeparator()
-        toolbar.addAction(self.new_tab_action)
 
     # ------------------------------------------------------------ database
 
@@ -446,46 +428,11 @@ class MainWindow(QMainWindow):
         if not menu.isEmpty():
             menu.exec(self.tree.viewport().mapToGlobal(position))
 
-    # ------------------------------------------------------------ SQL tabs
-
-    def _sql_tabs(self):
-        return [self.tabs.widget(index) for index in range(self.tabs.count())
-                if isinstance(self.tabs.widget(index), SqlTab)]
-
-    def new_sql_tab(self, path=None):
-        self.sql_tab_count += 1
-        tab = SqlTab(lambda: self.db, f'SQL {self.sql_tab_count}')
-        tab.executed.connect(self._after_sql)
-        tab.title_changed.connect(lambda: self._update_tab_title(tab))
-        self.tabs.setCurrentIndex(self.tabs.addTab(tab, tab.title()))
-        if path:
-            tab.load_file(path)
-        tab.editor.setFocus()
-        return tab
-
-    def _update_tab_title(self, tab):
-        index = self.tabs.indexOf(tab)
-        if index >= 0:
-            self.tabs.setTabText(index, tab.title())
-            self.tabs.setTabToolTip(index, tab.file_path or '')
-
-    def close_tab(self, index):
-        tab = self.tabs.widget(index)
-        if not isinstance(tab, SqlTab):
-            return
-        if tab.needs_saving():
-            answer = QMessageBox.question(self, 'Close SQL Tab', f'Save the changes of "{tab.title().rstrip("*")}"?',
-                                          QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-                                          QMessageBox.Save)
-            if answer == QMessageBox.Cancel or (answer == QMessageBox.Save and not tab.save_file()):
-                return
-        self.tabs.removeTab(index)
-        tab.deleteLater()
+    # ------------------------------------------------------------ SQL
 
     def execute_sql(self):
-        tab = self.tabs.currentWidget()
-        if isinstance(tab, SqlTab):
-            tab.execute()
+        if self.tabs.currentWidget() is self.sql_tab:
+            self.sql_tab.execute()
 
     def _after_sql(self, changed):
         if changed:
@@ -501,9 +448,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(is_open)
         self.write_action.setEnabled(pending)
         self.revert_action.setEnabled(pending)
-        in_sql_tab = isinstance(self.tabs.currentWidget(), SqlTab)
-        self.execute_action.setEnabled(is_open and in_sql_tab)
-        self.close_tab_action.setEnabled(in_sql_tab)
+        self.execute_action.setEnabled(is_open and self.tabs.currentWidget() is self.sql_tab)
         self.pending_label.setVisible(pending)
         title = f'{self.app_name} v{self.version}'
         self.setWindowTitle(f'{os.path.basename(self.db.path)}[*] - {title}' if is_open else title)
@@ -574,19 +519,10 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-        for path in paths:
-            if path.lower().endswith('.sql'):
-                self.new_sql_tab(path)
-        databases = [path for path in paths if not path.lower().endswith('.sql')]
-        if databases:
-            self.open_database(databases[0])
+        if paths:
+            self.open_database(paths[0])
 
     def closeEvent(self, event):
-        unsaved = [tab for tab in self._sql_tabs() if tab.needs_saving()]
-        if unsaved and QMessageBox.question(
-                self, 'Unsaved SQL', f'{len(unsaved)} SQL tab(s) have unsaved text.\nQuit anyway?') != QMessageBox.Yes:
-            event.ignore()
-            return
         if not self.close_database():
             event.ignore()
             return
