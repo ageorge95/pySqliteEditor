@@ -72,7 +72,7 @@ $VENV_DIR = 'venv'
 #   '>=3.10,!=3.12.1,<3.14'   same, but never 3.12.1
 #   '3.12'           only 3.12.x
 #   '3.12.4'         exactly 3.12.4
-$PYTHON_VERSION = '>=3.15.2'
+$PYTHON_VERSION = '==3.15.3'
 
 # Which Pythons uv may use:
 #   'managed'       prefer uv-managed (downloaded) Pythons, but also use installed ones
