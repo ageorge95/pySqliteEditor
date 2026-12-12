@@ -7,6 +7,13 @@ A simple, modern SQLite editor written in Python with PySide6.
 - **Databases**: create or open a database from the File menu, the recent files
   list, by dropping the file on the window, or by passing its path on the command
   line (`START.bat my.db`).
+- **Open Read-Only** (Ctrl+Shift+O, or hold Shift while choosing a recent file or
+  dropping a file): for databases that other programs are using. Nothing is
+  written to the file and no write lock is ever taken. Recent files remember how
+  they were opened.
+- **Export Database** (File menu): saves a consistent copy of the open database to
+  another file in the background, without disturbing other programs that use it;
+  see [Databases used by other programs](#databases-used-by-other-programs).
 - **Schema tree**: tables, views, indexes and triggers with their columns
   (type, PK, NOT NULL, default). The SQL of the selected object is shown below the
   tree. Right-click for browse, CSV export/import, copy name / CREATE statement
@@ -49,11 +56,36 @@ transaction: `PRAGMA` (applies immediately), `BEGIN` / `COMMIT` / `ROLLBACK` /
 and `DETACH` (SQLite refuses these while changes are pending, so write them
 first). Foreign key constraints are enforced (`PRAGMA foreign_keys = ON`).
 
+## Databases used by other programs
+
+- **Open them read-only.** While changes are pending (see above), this app holds
+  the database's write lock and other programs cannot write until you write or
+  revert them, even in WAL mode. A database opened read-only never takes that lock.
+  SQLite may leave empty `-wal` / `-shm` files next to a WAL database opened
+  read-only; they are harmless.
+- **Export Database** copies through its own read-only connection with SQLite's
+  backup API (never a plain file copy, which can catch a half-written state), so:
+  - it contains only data that is already written to the file; changes pending in
+    this app are not included (you are reminded when there are some);
+  - the window stays usable, the status bar shows the progress, and *Cancel*
+    stops it; the copy goes to a temporary file that replaces the target only when
+    it is complete;
+  - **WAL databases** (`PRAGMA journal_mode` = `wal`) are copied from one
+    snapshot; other programs keep reading and writing meanwhile;
+  - **other databases** (rollback journal) are copied a few MB at a time and the
+    lock is released between the steps, so other programs can still write. When
+    one does, SQLite starts the copy over. If that happens repeatedly, you can
+    keep trying or copy it in one go, which takes the estimated time shown and
+    makes other programs wait (or report *database is locked*) until it is done.
+- Long queries and the row count of large tables also read under a lock, so on a
+  rollback-journal database they briefly delay other programs' writes.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+N / Ctrl+O | New / open database |
+| Ctrl+Shift+O | Open a database read-only |
 | Ctrl+S | Write changes |
 | Ctrl+R | Refresh the schema and the shown table |
 | Ctrl+Enter, F5 | Execute the SQL (or the selected part) in the *Execute SQL* tab |
@@ -110,6 +142,7 @@ python -m pytest
 | `py_sqlite_editor/browse_tab.py` | *Browse Data* tab |
 | `py_sqlite_editor/sql_tab.py` | *Execute SQL* tab |
 | `py_sqlite_editor/dialogs.py` | *Create Table* and *Import CSV* dialogs |
+| `py_sqlite_editor/export.py` | *Export Database* in a background thread, progress in the status bar |
 | `py_sqlite_editor/models.py` | Qt table models (lazy loaded table data, query results) |
 | `py_sqlite_editor/widgets.py` | Shared widgets: data grid, SQL editor, helpers |
 | `py_sqlite_editor/highlighter.py` | SQL syntax highlighting |

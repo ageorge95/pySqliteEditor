@@ -1,13 +1,18 @@
+import os
 import sqlite3
 
 import pytest
 
+from py_sqlite_editor import database as database_module
 from py_sqlite_editor.database import (ColumnDef,
                                        Database,
+                                       ExportCancelled,
+                                       ExportRestarted,
                                        build_create_table_sql,
                                        coerce_value,
                                        column_affinity,
                                        detect_delimiter,
+                                       export_database,
                                        infer_column_type,
                                        is_read_only,
                                        needs_transaction,
@@ -280,3 +285,145 @@ def test_export_csv(db, tmp_path):
     count = db.export_csv(str(path), db.table_info('people'), where='age IS NOT NULL', order=(2, False))
     assert count == 2
     assert path.read_text(encoding='utf-8').splitlines() == ['id,name,age,note', '2,Bob,25,', '1,Ann,31,']
+
+
+# ---------------------------------------------------------------- read-only and export
+
+
+def _make_database(path, rows=3, wal=False):
+    connection = sqlite3.connect(path, isolation_level=None)
+    if wal:
+        connection.execute('PRAGMA journal_mode = WAL')
+    connection.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)')
+    connection.executemany('INSERT INTO t (v) VALUES (randomblob(1000))', [()] * rows)
+    connection.close()
+    return str(path)
+
+
+def _row_count(path):
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+        return connection.execute('SELECT count(*) FROM t').fetchone()[0]
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def small_steps(monkeypatch):
+    """Copy two pages per backup step without pauses, so that small test databases take many steps."""
+    monkeypatch.setattr(database_module, 'EXPORT_STEP_BYTES', 2 * 4096)
+    monkeypatch.setattr(database_module, 'EXPORT_PAUSE', 0)
+
+
+def test_open_read_only(tmp_path):
+    path = _make_database(tmp_path / 'special #1 %20 ă.db')  # characters that need quoting in a URI
+    database = Database(path, read_only=True)
+    try:
+        info = database.table_info('t')
+        assert database.read_only and info.key == ['rowid'] and not info.editable
+        assert database.count_rows(info) == 3
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            database.execute('DELETE FROM t')
+        assert not database.in_transaction
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize('wal', [False, True])
+def test_export_database(tmp_path, wal):
+    source = _make_database(tmp_path / 'source.db', rows=50, wal=wal)
+    calls = []
+    result = export_database(source, str(tmp_path / 'copy.db'), progress=lambda *args: calls.append(args))
+    assert result.snapshot == wal  # automatic: one snapshot for WAL, step-wise otherwise
+    assert result.restarts == 0 and result.size == os.path.getsize(tmp_path / 'copy.db')
+    assert _row_count(str(tmp_path / 'copy.db')) == 50
+    assert calls[-1][0] == calls[-1][1] > 0 and not calls[-1][2]
+    assert sorted(os.listdir(tmp_path)) == sorted(['copy.db', 'source.db'] + (['source.db-shm', 'source.db-wal']
+                                                                             if wal else []))
+
+
+def test_export_contains_only_committed_data(tmp_path):
+    source = _make_database(tmp_path / 'source.db')
+    database = Database(source)
+    database.execute('DELETE FROM t')  # pending, not written yet
+    export_database(source, str(tmp_path / 'copy.db'))
+    database.close()
+    assert _row_count(str(tmp_path / 'copy.db')) == 3
+
+
+def test_export_replaces_target_and_its_leftover_files(tmp_path):
+    source = _make_database(tmp_path / 'source.db')
+    target = _make_database(tmp_path / 'old.db', rows=10)
+    (tmp_path / 'old.db-journal').write_bytes(b'stale')
+    export_database(source, target)
+    assert not os.path.exists(target + '-journal')
+    assert _row_count(target) == 3
+
+
+def test_export_rejects_bad_targets(tmp_path):
+    source = _make_database(tmp_path / 'source.db')
+    with pytest.raises(ValueError):
+        export_database(source, str(tmp_path / '.' / 'source.db'))
+    with pytest.raises(FileNotFoundError):
+        export_database(str(tmp_path / 'missing.db'), str(tmp_path / 'copy.db'))
+    (tmp_path / 'text.db').write_text('not a database' * 100)
+    with pytest.raises(sqlite3.DatabaseError):
+        export_database(str(tmp_path / 'text.db'), str(tmp_path / 'copy.db'))
+    assert sorted(os.listdir(tmp_path)) == ['source.db', 'text.db']  # no temporary files left
+
+
+def test_export_cancel_keeps_the_old_target(tmp_path, small_steps):
+    source = _make_database(tmp_path / 'source.db', rows=50)
+    target = _make_database(tmp_path / 'old.db', rows=10)
+
+    def cancel(copied, total, waiting):
+        raise ExportCancelled()
+
+    with pytest.raises(ExportCancelled):
+        export_database(source, target, progress=cancel)
+    assert _row_count(target) == 10
+    assert sorted(os.listdir(tmp_path)) == ['old.db', 'source.db']
+
+
+def test_step_wise_export_restarts_when_another_connection_writes(tmp_path, small_steps):
+    source = _make_database(tmp_path / 'source.db', rows=50)
+    writer = sqlite3.connect(source, isolation_level=None)
+    steps = []
+
+    def write(copied, total, waiting):
+        steps.append(copied)
+        writer.execute('INSERT INTO t (v) VALUES (1)')
+
+    with pytest.raises(ExportRestarted) as raised:
+        export_database(source, str(tmp_path / 'copy.db'), snapshot=False, progress=write, max_restarts=2)
+    assert raised.value.restarts == 2 and raised.value.estimate > 0
+    assert steps == [2, 2]  # every write makes SQLite start over; noticed right away
+    assert not os.path.exists(tmp_path / 'copy.db')
+
+    # A snapshot of a WAL database is not disturbed: it copies the rows committed when it started.
+    writer.execute('PRAGMA journal_mode = WAL')
+    expected = writer.execute('SELECT count(*) FROM t').fetchone()[0]
+    result = export_database(source, str(tmp_path / 'copy.db'), progress=write)
+    writer.close()
+    assert result.snapshot and result.restarts == 0
+    assert _row_count(str(tmp_path / 'copy.db')) == expected
+
+
+def test_export_waits_for_a_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(database_module, 'EXPORT_BUSY_TIMEOUT', 0.01)
+    source = _make_database(tmp_path / 'source.db')
+    writer = sqlite3.connect(source, isolation_level=None)
+    writer.execute('BEGIN EXCLUSIVE')
+    writer.execute('INSERT INTO t (v) VALUES (1)')
+    waits = []
+
+    def progress(copied, total, waiting):
+        if waiting:
+            waits.append(total)
+            writer.execute('COMMIT')  # the other program finishes its transaction
+
+    export_database(source, str(tmp_path / 'copy.db'), progress=progress)
+    writer.close()
+    assert waits == [0]
+    assert _row_count(str(tmp_path / 'copy.db')) == 4

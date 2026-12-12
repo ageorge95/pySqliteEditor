@@ -225,6 +225,8 @@ class BrowseTab(QWidget):
         text = f'{model.total:,} row(s)'
         if model.where:
             text += ' matching the filter'
-        if not editable:
+        if model.info.read_only:
+            text += '  ·  read-only database'
+        elif not editable:
             text += '  ·  read-only view' if model.info.type == 'view' else '  ·  read-only (no row key)'
         self.count_label.setText(text)

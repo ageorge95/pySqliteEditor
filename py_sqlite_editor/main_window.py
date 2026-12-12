@@ -3,6 +3,7 @@
 import os
 import platform
 import sqlite3
+import time
 
 from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import QSettings, Qt, QTimer, qVersion
@@ -19,8 +20,9 @@ from PySide6.QtWidgets import (QApplication,
                                QTreeWidgetItem)
 
 from py_sqlite_editor.browse_tab import BrowseTab
-from py_sqlite_editor.database import OBJECT_TYPES, Database
+from py_sqlite_editor.database import OBJECT_TYPES, Database, ExportCancelled, ExportRestarted
 from py_sqlite_editor.dialogs import CreateTableDialog, ImportCsvDialog
+from py_sqlite_editor.export import ExportStatus, ExportThread, format_size
 from py_sqlite_editor.sql_tab import SqlTab
 from py_sqlite_editor.theme import THEMES, apply_theme
 from py_sqlite_editor.widgets import (SqlEditor,
@@ -45,6 +47,8 @@ class MainWindow(QMainWindow):
         self.version = version
         self.db = None
         self.objects = {}  # (type, name) -> SchemaObject
+        self.export_thread = None
+        self._closing = False
         self.theme = 'System'
         self._applying_theme = False
         self.settings = QSettings()
@@ -56,6 +60,13 @@ class MainWindow(QMainWindow):
         self._create_menus()
         self._create_toolbar()
 
+        self.export_status = ExportStatus()
+        self.statusBar().addPermanentWidget(self.export_status)
+        self.read_only_label = QLabel('Read-only')
+        self.read_only_label.setStyleSheet('font-weight: bold; padding: 0 6px;')
+        self.read_only_label.setToolTip('Opened read-only: the database file is never written to '
+                                        'or locked for writing.')
+        self.statusBar().addPermanentWidget(self.read_only_label)
         self.pending_label = QLabel('●  Uncommitted changes')
         self.pending_label.setStyleSheet('color: #e8a23a; font-weight: bold; padding: 0 6px;')
         self.pending_label.setToolTip('Write Changes (Ctrl+S) saves them, Revert Changes discards them.')
@@ -82,7 +93,16 @@ class MainWindow(QMainWindow):
         self.open_action = make_action(self, '&Open Database…', self.open_database_dialog,
                                        theme_icon('DocumentOpen', QStyle.SP_DialogOpenButton), ['Ctrl+O'],
                                        'Open a database file')
+        self.open_read_only_action = make_action(self, 'Open Read-&Only…',
+                                                 lambda: self.open_database_dialog(read_only=True),
+                                                 shortcuts=['Ctrl+Shift+O'],
+                                                 tip='Open a database without ever writing to it, '
+                                                     'e.g. one that other programs are using')
         self.close_action = make_action(self, '&Close Database', self.close_database, tip='Close the database')
+        self.export_action = make_action(self, '&Export Database…', self.export_database,
+                                         theme_icon('DocumentSaveAs', QStyle.SP_DriveHDIcon),
+                                         tip='Save a copy of the database without disturbing other programs '
+                                             'that use it')
         self.write_action = make_action(self, '&Write Changes', self.write_changes,
                                         theme_icon('DocumentSave', QStyle.SP_DialogSaveButton), ['Ctrl+S'],
                                         'Write all pending changes to the database file')
@@ -146,12 +166,14 @@ class MainWindow(QMainWindow):
 
     def _create_menus(self):
         menu = self.menuBar().addMenu('&File')
-        menu.addActions([self.new_action, self.open_action])
+        menu.addActions([self.new_action, self.open_action, self.open_read_only_action])
         self.recent_menu = menu.addMenu('Open &Recent')
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         menu.addAction(self.close_action)
         menu.addSeparator()
         menu.addActions([self.write_action, self.revert_action])
+        menu.addSeparator()
+        menu.addAction(self.export_action)
         menu.addSeparator()
         menu.addAction(self.exit_action)
 
@@ -186,14 +208,14 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addActions([self.write_action, self.revert_action])
         toolbar.addSeparator()
-        toolbar.addActions([self.create_table_action, self.import_action, self.refresh_action])
+        toolbar.addActions([self.create_table_action, self.import_action, self.export_action, self.refresh_action])
 
     # ------------------------------------------------------------ database
 
-    def open_database_dialog(self):
-        path = ask_open_path(self, 'Open Database', DB_FILTER)
+    def open_database_dialog(self, read_only=False):
+        path = ask_open_path(self, 'Open Database Read-Only' if read_only else 'Open Database', DB_FILTER)
         if path:
-            self.open_database(path)
+            self.open_database(path, read_only=read_only)
 
     def new_database(self):
         path = ask_save_path(self, 'New Database', 'database.db', DB_FILTER)
@@ -209,22 +231,21 @@ class MainWindow(QMainWindow):
             return
         self.open_database(path, create=True)
 
-    def open_database(self, path, create=False):
+    def open_database(self, path, create=False, read_only=False):
         if not self.close_database():
             return
         try:
-            self.db = Database(path, create)
+            self.db = Database(path, create, read_only)
         except (sqlite3.Error, OSError) as error:
             QMessageBox.critical(self, 'Open Database', f'Cannot open {path}:\n{error}')
             if not os.path.exists(path):
                 self._set_recent_files([file for file in self._recent_files() if file != path])
             return
-        self._set_recent_files([self.db.path] + [file for file in self._recent_files()
-                                                 if os.path.normcase(file) != os.path.normcase(self.db.path)])
+        self._add_recent_file(self.db.path, read_only)
         self.browse_tab.set_database(self.db)
         self.refresh_schema()
         self.update_state()
-        self.statusBar().showMessage(f'Opened {self.db.path}', 5000)
+        self.statusBar().showMessage(f'Opened {self.db.path}' + (' read-only' if read_only else ''), 5000)
 
     def close_database(self):
         """Close the database, asking about pending changes; return False when cancelled."""
@@ -295,6 +316,72 @@ class MainWindow(QMainWindow):
             self.browse(dialog.table_name)
             self.update_state()
             self.statusBar().showMessage(f'Imported {dialog.imported:,} row(s) into "{dialog.table_name}".', 8000)
+
+    def export_database(self):
+        if self.db is None or self.export_thread is not None:
+            return
+        if self.db.in_transaction and QMessageBox.information(
+                self, 'Export Database',
+                'The copy contains only the data already written to the database file: your uncommitted '
+                'changes are not included.\n\nWrite them first (Ctrl+S) to include them.',
+                QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok) != QMessageBox.Ok:
+            return
+        stem, extension = os.path.splitext(os.path.basename(self.db.path))
+        name = f'{stem}_{time.strftime("%Y%m%d_%H%M%S")}{extension or ".db"}'
+        path = ask_save_path(self, 'Export Database', name, DB_FILTER)
+        if path:
+            self._start_export(self.db.path, path)
+
+    def _start_export(self, source, target, snapshot=None):
+        thread = ExportThread(source, target, snapshot, self)
+        thread.finished.connect(lambda: self._export_finished(thread))
+        self.export_thread = thread
+        self.export_status.track(thread)
+        thread.start()
+        self.update_state()
+
+    def _export_finished(self, thread):
+        self.export_thread = None
+        self.export_status.clear()
+        thread.deleteLater()
+        if self._closing:
+            return
+        self.update_state()
+        error = thread.error
+        if error is None:
+            self.statusBar().showMessage(f'Exported the database to {thread.target} '
+                                         f'({format_size(thread.result.size)} in {thread.result.elapsed:.1f} s).',
+                                         10000)
+        elif isinstance(error, ExportCancelled):
+            self.statusBar().showMessage('Export cancelled.', 5000)
+        elif isinstance(error, ExportRestarted):
+            self._ask_export_in_one_go(thread.source, thread.target, error)
+        else:
+            QMessageBox.warning(self, 'Export Database', f'Export failed:\n{error}')
+
+    def _ask_export_in_one_go(self, source, target, error):
+        """A step-wise export keeps starting over: offer to copy in one go, which blocks other writers meanwhile."""
+        if error.estimate is None:
+            duration = ''
+        elif error.estimate < 1:
+            duration = ' (less than a second)'
+        else:
+            duration = f' (about {error.estimate:.0f} s)'
+        box = QMessageBox(QMessageBox.Question, 'Export Database',
+                          f'Other programs keep changing the database, so the copy had to start over '
+                          f'{error.restarts} times.', parent=self)
+        box.setInformativeText(f'Copy it in one go? Until the copy is done{duration}, other programs cannot write '
+                               'to the database: they wait, or report that the database is locked.\n\n'
+                               'Keep Trying copies it again without blocking them.')
+        one_go = box.addButton('Copy in One Go', QMessageBox.AcceptRole)
+        keep_trying = box.addButton('Keep Trying', QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(keep_trying)
+        box.exec()
+        if box.clickedButton() in (one_go, keep_trying):
+            self._start_export(source, target, snapshot=box.clickedButton() is one_go)
+        else:
+            self.statusBar().showMessage('Export cancelled.', 5000)
 
     def export_table(self, name):
         path = ask_save_path(self, 'Export to CSV', f'{name}.csv', CSV_FILTER)
@@ -414,17 +501,19 @@ class MainWindow(QMainWindow):
             add_menu_action(menu, 'Copy Name', lambda: QApplication.clipboard().setText(data[2]))
         elif schema_object is not None:
             object_type, name = schema_object.type, schema_object.name
+            writable = not self.db.read_only
             if object_type in ('table', 'view'):
                 add_menu_action(menu, 'Browse Data', lambda: self.browse(name))
                 add_menu_action(menu, 'Export to CSV…', lambda: self.export_table(name))
                 if object_type == 'table':
-                    add_menu_action(menu, 'Import CSV into Table…', lambda: self.import_csv(name))
+                    add_menu_action(menu, 'Import CSV into Table…', lambda: self.import_csv(name), writable)
                 menu.addSeparator()
             add_menu_action(menu, 'Copy Name', lambda: QApplication.clipboard().setText(name))
             add_menu_action(menu, 'Copy CREATE Statement', lambda: QApplication.clipboard().setText(schema_object.sql))
             if object_type in OBJECT_TYPES:
                 menu.addSeparator()
-                add_menu_action(menu, f'Drop {object_type.title()}…', lambda: self.drop_object(object_type, name))
+                add_menu_action(menu, f'Drop {object_type.title()}…', lambda: self.drop_object(object_type, name),
+                                writable)
         if not menu.isEmpty():
             menu.exec(self.tree.viewport().mapToGlobal(position))
 
@@ -443,15 +532,23 @@ class MainWindow(QMainWindow):
 
     def update_state(self):
         is_open = self.db is not None
+        read_only = is_open and self.db.read_only
         pending = is_open and self.db.in_transaction
-        for action in (self.close_action, self.create_table_action, self.import_action, self.refresh_action):
+        for action in (self.close_action, self.refresh_action):
             action.setEnabled(is_open)
+        for action in (self.create_table_action, self.import_action):
+            action.setEnabled(is_open and not read_only)
+        self.export_action.setEnabled(is_open and self.export_thread is None)
         self.write_action.setEnabled(pending)
         self.revert_action.setEnabled(pending)
         self.execute_action.setEnabled(is_open and self.tabs.currentWidget() is self.sql_tab)
+        self.read_only_label.setVisible(read_only)
         self.pending_label.setVisible(pending)
         title = f'{self.app_name} v{self.version}'
-        self.setWindowTitle(f'{os.path.basename(self.db.path)}[*] - {title}' if is_open else title)
+        if is_open:
+            name = os.path.basename(self.db.path) + (' (read-only)' if read_only else '')
+            title = f'{name}[*] - {title}'
+        self.setWindowTitle(title)
         self.setWindowModified(pending)
 
     def set_theme(self, theme):
@@ -468,21 +565,46 @@ class MainWindow(QMainWindow):
         if self.theme == 'System' and not self._applying_theme:
             self.set_theme('System')
 
-    def _recent_files(self):
-        value = self.settings.value('recent_files', [])
+    def _settings_list(self, key):
+        value = self.settings.value(key, [])
         if isinstance(value, str):  # QSettings returns a single string for one-element lists
             value = [value]
         return [str(path) for path in value or []]
 
-    def _set_recent_files(self, files):
-        self.settings.setValue('recent_files', files[:MAX_RECENT])
+    def _recent_files(self):
+        return self._settings_list('recent_files')
+
+    def _read_only_files(self):
+        """normcase() of the recent files that were last opened read-only."""
+        return {os.path.normcase(path) for path in self._settings_list('recent_read_only')}
+
+    def _set_recent_files(self, files, read_only_files=None):
+        """Store the recent files; read_only_files (default: unchanged) is a set like _read_only_files()."""
+        files = files[:MAX_RECENT]
+        if read_only_files is None:
+            read_only_files = self._read_only_files()
+        self.settings.setValue('recent_files', files)
+        self.settings.setValue('recent_read_only', [path for path in files
+                                                    if os.path.normcase(path) in read_only_files])
+
+    def _add_recent_file(self, path, read_only):
+        key = os.path.normcase(path)
+        read_only_files = self._read_only_files() - {key}
+        if read_only:
+            read_only_files.add(key)
+        self._set_recent_files([path] + [file for file in self._recent_files() if os.path.normcase(file) != key],
+                               read_only_files)
 
     def _fill_recent_menu(self):
         self.recent_menu.clear()
         files = self._recent_files()
+        read_only_files = self._read_only_files()
         for number, path in enumerate(files, 1):
-            add_menu_action(self.recent_menu, f'&{number % 10}  {path.replace("&", "&&")}',
-                            lambda path=path: self.open_database(path))
+            read_only = os.path.normcase(path) in read_only_files
+            action = add_menu_action(
+                self.recent_menu, f'&{number % 10}  {path.replace("&", "&&")}' + ('  (read-only)' if read_only else ''),
+                lambda path=path, read_only=read_only: self.open_database(path, read_only=read_only or _shift_held()))
+            action.setStatusTip('Hold Shift to open it read-only')
         if files:
             self.recent_menu.addSeparator()
             add_menu_action(self.recent_menu, 'Clear List', lambda: self._set_recent_files([]))
@@ -515,16 +637,36 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event):
         if any(url.isLocalFile() for url in event.mimeData().urls()):
-            event.acceptProposedAction()
+            self.dragMoveEvent(event)
+
+    def dragMoveEvent(self, event):
+        # Always a copy: Shift (open read-only) proposes a move, after which the source could delete the file.
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
 
     def dropEvent(self, event):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
         if paths:
-            self.open_database(paths[0])
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            self.open_database(paths[0], read_only=bool(event.modifiers() & Qt.ShiftModifier))
 
     def closeEvent(self, event):
+        if self.export_thread is not None and QMessageBox.question(
+                self, 'Export Database', 'The database is still being exported.\nCancel the export and exit?'
+        ) != QMessageBox.Yes:
+            event.ignore()
+            return
         if not self.close_database():
             event.ignore()
             return
+        if self.export_thread is not None:
+            self._closing = True
+            self.export_thread.cancel()
+            self.export_thread.wait()
         self._save_layout()
         event.accept()
+
+
+def _shift_held():
+    return bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)

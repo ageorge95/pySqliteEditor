@@ -10,8 +10,10 @@ import itertools
 import os
 import re
 import sqlite3
+import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+import urllib.parse
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 
 # 'UPDATE/INSERT ... RETURNING' (SQLite 3.35+) lets the grid read back an edited row in one step.
@@ -20,6 +22,13 @@ MAX_RESULT_ROWS = 100_000
 COLUMN_TYPES = ('INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB')
 CSV_DELIMITERS = (',', ';', '\t', '|')
 OBJECT_TYPES = ('table', 'view', 'index', 'trigger')
+DATABASE_SUFFIXES = ('-journal', '-wal', '-shm')  # files SQLite keeps next to a database
+
+EXPORT_STEP_BYTES = 4 << 20  # copied per backup step
+EXPORT_PAUSE = 0.01  # seconds between the steps of a step-wise export, so that other programs can write
+EXPORT_MAX_RESTARTS = 3
+EXPORT_BUSY_TIMEOUT = 0.5  # seconds to wait for another program's lock before reporting 'waiting'
+_BUSY_CODES = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 _READ_KEYWORDS = frozenset({'SELECT', 'VALUES', 'EXPLAIN'})
 # Statements that manage transactions themselves or cannot run inside one.
@@ -73,10 +82,11 @@ class TableInfo:
     type: str  # 'table' or 'view'
     columns: list
     key: list  # SQL expressions that identify a row; empty = read-only
+    read_only: bool = False  # the database was opened read-only
 
     @property
     def editable(self):
-        return bool(self.key)
+        return bool(self.key) and not self.read_only
 
 
 @dataclass
@@ -99,8 +109,38 @@ class ColumnDef:
     default: str = ''
 
 
+@dataclass
+class ExportResult:
+    size: int  # bytes
+    snapshot: bool  # True: copied inside one read transaction
+    restarts: int  # times a step-wise copy started over
+    elapsed: float
+
+
+class ExportCancelled(Exception):
+    """Raised by a progress callback to stop export_database()."""
+
+
+class ExportRestarted(Exception):
+    """A step-wise export started over too often because other programs kept changing the database."""
+
+    def __init__(self, restarts, estimate):
+        super().__init__(f'The database was changed {restarts} times during the copy.')
+        self.restarts = restarts
+        self.estimate = estimate  # seconds a copy in one go would take, or None
+
+
 def quote_identifier(name):
     return '"' + name.replace('"', '""') + '"'
+
+
+def sqlite_uri(path, **parameters):
+    """file: URI of path (also for Windows drive and UNC paths), see https://sqlite.org/uri.html."""
+    path = os.path.abspath(path).replace(os.sep, '/')
+    if not path.startswith('/'):
+        path = '/' + path  # C:/x.db -> /C:/x.db
+    query = urllib.parse.urlencode(parameters)
+    return 'file://' + urllib.parse.quote(path, safe='/:') + (f'?{query}' if query else '')
 
 
 def split_statements(sql):
@@ -291,12 +331,17 @@ def _decode_text(data):
 
 
 class Database:
-    def __init__(self, path, create=False):
+    def __init__(self, path, create=False, read_only=False):
+        """Open path; read_only never writes to the file nor takes a write lock on it."""
         if not create and not os.path.isfile(path):
             raise FileNotFoundError(f'File not found: {path}')
         self.path = os.path.abspath(path)
+        self.read_only = read_only
         # isolation_level=None: no implicit transactions, they are managed explicitly below.
-        self.connection = sqlite3.connect(self.path, isolation_level=None)
+        if read_only:
+            self.connection = sqlite3.connect(sqlite_uri(self.path, mode='ro'), uri=True, isolation_level=None)
+        else:
+            self.connection = sqlite3.connect(self.path, isolation_level=None)
         self.connection.text_factory = _decode_text
         try:
             self.connection.execute('SELECT count(*) FROM sqlite_master').fetchone()
@@ -386,7 +431,7 @@ class Database:
             raise ValueError(f'No table or view named "{name}".')
         columns = self.columns(name)
         key = self._row_key(name, columns) if row[0] == 'table' else []
-        return TableInfo(name, row[0], columns, key)
+        return TableInfo(name, row[0], columns, key, self.read_only)
 
     def _row_key(self, table, columns):
         """rowid (or an unused alias of it), else the primary key of a WITHOUT ROWID table."""
@@ -521,3 +566,106 @@ class Database:
                 connection.execute(create_sql)
             connection.executemany(insert_sql, values)
         return len(values)
+
+
+# ---------------------------------------------------------------- export
+
+
+def export_database(source, target, snapshot=None, progress=None, max_restarts=EXPORT_MAX_RESTARTS):
+    """Copy the database file source to target with SQLite's backup API; return an ExportResult.
+
+    Only committed data is copied: source is read through its own read-only connection, which
+    never writes to the file nor takes a write lock on it. The copy is made in a temporary file in
+    the target folder, which replaces target only when it is complete.
+
+    snapshot=True copies everything inside one read transaction. Other programs can keep writing
+    to a WAL database meanwhile, but in rollback-journal mode they have to wait until it is done.
+    snapshot=False copies a few MB per step and releases the lock between the steps, so other
+    programs can write; SQLite starts the copy over whenever one does, and ExportRestarted is
+    raised after max_restarts restarts. snapshot=None picks True for WAL databases, else False.
+
+    progress(copied_pages, total_pages, waiting) is called after every step; waiting is True while
+    another program's lock blocks the copy. An exception raised by it (ExportCancelled) stops the export.
+    """
+    source, target = os.path.abspath(source), os.path.abspath(target)
+    if not os.path.isfile(source):
+        raise FileNotFoundError(f'File not found: {source}')
+    if (os.path.normcase(source) == os.path.normcase(target)
+            or (os.path.exists(target) and os.path.samefile(source, target))):
+        raise ValueError('The copy cannot replace the database itself.')
+    report = progress or (lambda copied, total, waiting: None)
+    started = time.perf_counter()
+    handle, temp = tempfile.mkstemp('.tmp', os.path.basename(target) + '.', os.path.dirname(target))
+    os.close(handle)
+    try:
+        source_connection = sqlite3.connect(sqlite_uri(source, mode='ro'), uri=True, isolation_level=None,
+                                            timeout=EXPORT_BUSY_TIMEOUT)
+        try:
+            target_connection = sqlite3.connect(temp, isolation_level=None)
+            try:
+                target_connection.execute('PRAGMA journal_mode = OFF')  # an incomplete copy is deleted anyway
+                snapshot, restarts = _backup(source_connection, target_connection, snapshot, report, max_restarts)
+            finally:
+                target_connection.close()
+        finally:
+            source_connection.close()
+        # Files left by an old database at target would be applied to the copy and corrupt it.
+        for suffix in DATABASE_SUFFIXES:
+            if os.path.exists(target + suffix):
+                os.remove(target + suffix)
+        os.replace(temp, target)
+    except BaseException:
+        for path in (temp, *(temp + suffix for suffix in DATABASE_SUFFIXES)):
+            with suppress(OSError):
+                os.remove(path)
+        raise
+    return ExportResult(os.path.getsize(target), snapshot, restarts, time.perf_counter() - started)
+
+
+def _backup(source, target, snapshot, report, max_restarts):
+    """The copy of export_database(); return (snapshot, restarts)."""
+    _query(source, 'SELECT count(*) FROM sqlite_master', report)  # fails here for files that are not databases
+    if snapshot is None:
+        snapshot = _query(source, 'PRAGMA journal_mode', report).lower() == 'wal'
+    page_size = _query(source, 'PRAGMA page_size', report)
+    if snapshot:
+        # The backup uses this read transaction for all steps instead of one per step.
+        source.execute('BEGIN')
+        _query(source, 'SELECT count(*) FROM sqlite_master', report)
+    restarts, last_copied, pages_copied, copy_time = 0, 0, 0, 0.0
+    step_started = time.perf_counter()
+
+    def on_step(status, remaining, total):
+        nonlocal restarts, last_copied, pages_copied, copy_time, step_started
+        copied = total - remaining  # pages copied since the copy started (over)
+        if status in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE):
+            # Every successful step copies pages, so no progress means SQLite started over
+            # because another connection changed the database.
+            if status == sqlite3.SQLITE_OK and copied <= last_copied:
+                restarts += 1
+                last_copied = 0
+            pages_copied += copied - last_copied
+            copy_time += time.perf_counter() - step_started
+            last_copied = copied
+            if restarts >= max_restarts:
+                raise ExportRestarted(restarts, total * copy_time / pages_copied if pages_copied else None)
+        report(copied, total, status in _BUSY_CODES)
+        if not snapshot and status == sqlite3.SQLITE_OK:
+            time.sleep(EXPORT_PAUSE)
+        step_started = time.perf_counter()
+
+    # sleep: pause before retrying a step that another program's lock blocked
+    source.backup(target, pages=max(1, EXPORT_STEP_BYTES // page_size), progress=on_step, sleep=0.05)
+    return snapshot, restarts
+
+
+def _query(connection, sql, report):
+    """First value of the result of sql; retried (reporting the wait) while another program's lock blocks it."""
+    while True:
+        try:
+            return connection.execute(sql).fetchall()[0][0]
+        except sqlite3.OperationalError as error:
+            # The extended codes (e.g. SQLITE_BUSY_RECOVERY) keep the primary code in the low byte.
+            if ((getattr(error, 'sqlite_errorcode', None) or 0) & 0xFF) not in _BUSY_CODES:
+                raise
+        report(0, 0, True)
